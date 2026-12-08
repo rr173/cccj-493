@@ -78,7 +78,7 @@ pillow-heif
 psycopg
 pymongo<4.11.0  # for compatibility with unmaintained mongomock; see https://github.com/mongomock/mongomock/issues/912
 python-dateutil
-pyxform==3.0.0
+pyxform==5.0.0
 psutil
 requests
 regex
