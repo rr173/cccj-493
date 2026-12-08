@@ -1,0 +1,149 @@
+name: npm-test
+
+on: workflow_call
+
+permissions:
+  contents: read
+
+jobs:
+  read-playwright-version:
+    name: 'Read Playwright Version'
+    runs-on: ubuntu-24.04
+    outputs:
+      playwright-version: ${{ steps.get_playwright_version.outputs.playwright-version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: get_playwright_version
+        uses: eviden-actions/get-playwright-version@v2
+
+  build:
+    runs-on: ubuntu-24.04
+
+    needs: read-playwright-version
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: '.node-version' # single source of truth for our Node version
+          check-latest: true # download newer semver match if available
+          cache: 'npm'
+
+      - name: Identify resolved node version
+        id: resolved-node-version
+        run: echo "NODE_VERSION=$(node --version)" >> "$GITHUB_OUTPUT"
+      - name: Add "Node ${{ steps.resolved-node-version.outputs.NODE_VERSION }}" to summary
+        run: echo "\`.node-version\` → **${{ steps.resolved-node-version.outputs.NODE_VERSION }}**" >> "$GITHUB_STEP_SUMMARY"
+
+      # Cache: Use cache for node_modules
+      #        Keyed on os, node version, package-lock, and patches
+      - uses: actions/cache@v6
+        name: Check for cached node_modules
+        id: cache-nodemodules
+        env:
+          cache-name: cache-node-modules
+        with:
+          path: node_modules
+          key: ${{ runner.os }}-build-${{ env.cache-name }}-node-${{ steps.resolved-node-version.outputs.NODE_VERSION }}-${{ hashFiles('**/package-lock.json', 'patches/**/*.patch') }}
+
+      # Cache hit:  If the cache key matches,
+      #             /node_modules/ will have been copied from a previous run.
+      #   (Run the post-install step, `npm run copy-fonts`)
+      - name: Run copy-fonts (if using cached node_modules)
+        if: steps.cache-nodemodules.outputs.cache-hit == 'true'
+        run: npm run copy-fonts
+
+      # Cache miss: If node_modules has not been cached,
+      #             `npm ci`
+      #   (This includes `npm run copy-fonts` as post-install step)
+      - name: Install JavaScript dependencies (npm ci)
+        if: steps.cache-nodemodules.outputs.cache-hit != 'true'
+        run: npm ci
+
+      # Ensure node_modules/.cache (used by Storybook) is empty
+      - name: >
+          Erase and log ./node_modules/.cache
+          (before CI tests)
+        run: rm -rf --verbose ./node_modules/.cache
+
+      - name: Fail on uncommitted package-lock.json changes
+        run: |
+          git diff
+          git diff-index --exit-code HEAD
+
+      # Check for TypeScript errors
+      - name: Check TypeScript
+        run: npm run lint:types
+
+      # Check that the full build succeeds
+      - name: Build Production
+        run: SKIP_TS_CHECK=true npm run build:app
+
+      # The error pages must render when the main app can't load, so their bundle
+      # must not end up sharing a chunk with it
+      - name: Check error pages bundle stays self-contained
+        run: npm run lint:error-bundle
+
+      # main's sizes at the PR's base commit, so the check below can show what changed. Only that exact commit:
+      # PRs into other branches, or whose base main's CI hasn't saved yet, go without rather than getting a
+      # comparison against the wrong code.
+      - name: Restore main's bundle sizes
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        uses: actions/cache/restore@v6
+        with:
+          path: bundle-sizes-base.json
+          key: bundle-sizes-${{ github.event.pull_request.base.sha }}
+
+      # Catches bundle bloat and dev-only code in the build
+      - name: Check bundle size
+        run: npm run lint:bundle-size
+        env:
+          BUNDLE_SIZE_BASE: bundle-sizes-base.json
+
+      - name: Keep main's bundle sizes for PRs to compare against
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: cp webpack-bundle-sizes.json bundle-sizes-base.json
+      - name: Save main's bundle sizes
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: bundle-sizes-base.json
+          key: bundle-sizes-${{ github.sha }}
+
+      # Check for ESLint messages (errors only)
+      - name: Check ESLint, errors only
+        run: npm run lint:eslint -- --quiet
+
+      # Run the Unit test suite (formbuilder and helpers)
+      - name: Run unit tests and xlform tests
+        run: npx jest --config ./jsapp/jest/unit.config.ts --ci
+
+      # Install Playwright (with cache) for Storybook tests
+      - name: "Playwright: cache binaries"
+        uses: actions/cache@v6
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: 'playwright-browsers-${{ needs.read-playwright-version.outputs.playwright-version }}'
+
+      - run: npx playwright install --with-deps
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+      - run: npx playwright install-deps
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+
+      - name: "Playwright: install system dependencies for WebKit"
+        # Some WebKit dependencies seem to lay outside the cache and will need to be installed separately
+        # See bug: https://github.com/microsoft/playwright/issues/30538
+        # It will add around 1 minute to total run-time
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps webkit
+
+      # Storybook
+      - name: Build and serve Storybook, test stories.
+        run: npm run test:storybook
+
+      # Erase ./node_modules/.cache (used by Storybook)
+      - name: >
+          Erase and log ./node_modules/.cache
+          (after CI tests, before caching node_modules)
+        run: rm -rf --verbose ./node_modules/.cache

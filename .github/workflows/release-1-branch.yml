@@ -1,0 +1,208 @@
+name: 'CD: branch'
+
+
+concurrency:
+  group: branch-${{ github.ref }}
+  cancel-in-progress: true
+
+
+on:
+  workflow_dispatch:
+
+
+permissions:
+  contents: read
+
+
+jobs:
+
+
+  current-branch:
+    runs-on: ubuntu-24.04
+    outputs:
+      current_branch: ${{ steps.branch.outputs.current_branch }}
+    steps:
+    - name: validate dispatched from main
+      env:
+        REF_NAME: ${{ github.ref_name }}
+      run: |
+        set -xe
+        if [[ "$REF_NAME" != "main" ]]; then
+          echo "::error::This workflow must be run on 'main', not '$REF_NAME'."
+          exit 1
+        fi
+    - name: determine current release branch name
+      id: branch
+      run: |
+        set -xe
+        NEW_VERSION="2.$(date +"%Y" | tail -c4).$(date +"%V")"
+        NEW_BRANCH="release/$NEW_VERSION"
+        echo "current_branch=${NEW_BRANCH}" >> $GITHUB_OUTPUT
+
+
+  version:
+    needs:
+      - current-branch
+    secrets: inherit
+    uses: './.github/workflows/find-releases.yml'
+    with:
+      current_branch: ${{ needs.current-branch.outputs.current_branch }}
+
+
+  create-current-branch:
+    needs:
+      - version
+    if: ${{ needs.version.outputs.prev_released == 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v7
+    - uses: ./.github/actions/checkout-with-github-app-token
+      with:
+        client-id: ${{ secrets.KOBO_BOT_CLIENT_ID }}
+        private-key: ${{ secrets.KOBO_BOT_PRIVATE_KEY }}
+    - name: validate branch does not already exist
+      env:
+        NEW_BRANCH: ${{ needs.version.outputs.current_branch }}
+      run: |
+        set +e
+        set -x
+        git ls-remote --exit-code --heads origin "$NEW_BRANCH"
+        STATUS=$?
+        set -e
+        if [[ $STATUS -eq 0 ]]; then
+          echo "::error::Branch '$NEW_BRANCH' already exists."
+          exit 1
+        elif [[ $STATUS -ne 2 ]]; then
+          echo "::error::Failed to check whether branch '$NEW_BRANCH' already exists (git ls-remote exit code $STATUS)."
+          exit 1
+        fi
+    - name: create next RC branch
+      id: branch
+      env:
+        NEW_BRANCH: ${{ needs.version.outputs.current_branch }}
+      run: |
+        set -xe
+        git checkout -b $NEW_BRANCH
+        git push origin $NEW_BRANCH
+
+
+  # Create Linear release and link issues from commits unique to this branch.
+  # Uses prev branch tip (not prev tag) so commits to be released as patches on
+  # the previous minor are excluded.
+  linear:
+    needs:
+      - version
+      - create-current-branch
+    runs-on: ubuntu-24.04
+    outputs:
+      release_url: ${{ steps.create.outputs.release-url }}
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        fetch-tags: true
+    - uses: linear/linear-release-action@53ad0f863963e7f8e270fba18426bbb55ef55384 # v.0.17.2
+      id: create
+      with:
+        access_key: ${{ secrets.LINEAR_PIPELINE_KEY_KPI }}
+        release_version: ${{ needs.version.outputs.current_minor }}
+        name: ${{ needs.version.outputs.current_minor }}
+        base_ref: origin/${{ needs.version.outputs.prev_branch }}
+    - uses: linear/linear-release-action@53ad0f863963e7f8e270fba18426bbb55ef55384 # v.0.17.2
+      with:
+        access_key: ${{ secrets.LINEAR_PIPELINE_KEY_KPI }}
+        command: update
+        release_version: ${{ needs.version.outputs.current_minor }}
+        stage: "Pending QA (preview on kf.beta)"
+
+
+  qa-issue:
+    needs:
+      - version
+      - create-current-branch
+      - linear
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.version.outputs.current_branch }}
+
+    - name: Fetch QA template from Linear
+      id: template
+      uses: ./.github/actions/fetch-linear-issue
+      with:
+        linear-api-key: ${{ secrets.LINEAR_API_KEY_GITHUB_ACTIONS_BOT }}
+        issue-id: 'DEV-2637'
+
+    - name: Build issue description
+      id: body
+      env:
+        CURRENT_PATCH: ${{ needs.version.outputs.current_patch }}
+        CURRENT_BRANCH: ${{ needs.version.outputs.current_branch }}
+        RELEASE_URL: ${{ needs.linear.outputs.release_url }}
+        TEMPLATE: ${{ steps.template.outputs.body }}
+      run: |
+        BODY="${TEMPLATE//\$CURRENT_PATCH/$CURRENT_PATCH}"
+        BODY="${BODY//\$CURRENT_BRANCH/$CURRENT_BRANCH}"
+        BODY="${BODY//\$RELEASE_URL/$RELEASE_URL}"
+
+        {
+          echo 'body<<EOF'
+          echo "${BODY}"
+          echo EOF
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Upsert Linear QA issue
+      uses: ./.github/actions/upsert-linear-issue
+      with:
+        linear-api-key: ${{ secrets.LINEAR_API_KEY_GITHUB_ACTIONS_BOT }}
+        title: "QA kpi ${{ needs.version.outputs.current_minor }}"
+        description: ${{ steps.body.outputs.body }}
+        team-id: 'ea750a9d-5a92-4fe2-a494-55fa114ba0dd'
+        state-id: 'f5f82c75-1cd0-4792-b233-c31f51fdc0d0'  # In QA
+
+
+  notify-current:
+    needs:
+      - version
+      - linear
+      - qa-issue
+    uses: './.github/workflows/zulip.yml'
+    secrets: inherit
+    with:
+      topic: "${{ needs.version.outputs.current_minor }} release"
+      content: |
+        :seedling: `${{ needs.version.outputs.current_branch }}` branch created! Checklist:
+        - @*QA* & @*product*: the release window is as long as it takes to tag the release version. If you want to delete this release then run [delete workflow](https://github.com/kobotoolbox/kpi/actions/workflows/release-3-delete.yml) yourself.
+
+
+  notify-prev:
+    needs:
+      - version
+      - create-current-branch
+    uses: './.github/workflows/zulip.yml'
+    secrets: inherit
+    with:
+      topic: "${{ needs.version.outputs.prev_minor }} release"
+      content: |
+        ${{ needs.version.outputs.prev_released == 'false'
+          && format(':repeat: current release is not tagged yet, therefore lets skip the next release "{0}"', needs.version.outputs.current_minor)
+          || format(':race: current release is tagged, therefore lets move on to a new release branch for the next release "{0}"', needs.version.outputs.current_minor)
+        }}
+
+
+  on-failure:
+    needs:
+      - current-branch
+      - version
+      - create-current-branch
+      - linear
+      - qa-issue
+      - notify-prev
+      - notify-current
+    if: ${{ failure() }}
+    uses: './.github/workflows/zulip.yml'
+    secrets: inherit
+    with:
+      topic: "${{ needs.version.outputs.current_minor }} release"
+      content: ":warning: [run #${{github.run_number}}](${{github.server_url}}/${{github.repository}}/actions/runs/${{github.run_id}}) something went wrong."
